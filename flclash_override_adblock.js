@@ -189,6 +189,19 @@ function main(config) {
   };
 
   config.rules = [
+    // 本机和局域网始终直连，不受「国内」策略组选择的影响。
+    "DOMAIN,localhost,DIRECT",
+    "DOMAIN-SUFFIX,local,DIRECT",
+    "DOMAIN-SUFFIX,lan,DIRECT",
+    "IP-CIDR,127.0.0.0/8,DIRECT,no-resolve",
+    "IP-CIDR,10.0.0.0/8,DIRECT,no-resolve",
+    "IP-CIDR,172.16.0.0/12,DIRECT,no-resolve",
+    "IP-CIDR,192.168.0.0/16,DIRECT,no-resolve",
+    "IP-CIDR,169.254.0.0/16,DIRECT,no-resolve",
+    "IP-CIDR6,::1/128,DIRECT,no-resolve",
+    "IP-CIDR6,fc00::/7,DIRECT,no-resolve",
+    "IP-CIDR6,fe80::/10,DIRECT,no-resolve",
+
     // 去广告规则必须放在业务分流规则之前，避免广告请求被送入代理。
     "GEOSITE,category-ads-all,广告",
     "RULE-SET,antiAdRules,广告",
@@ -358,17 +371,7 @@ function main(config) {
     "DOMAIN-SUFFIX,xboxlive.com,微软",
     "DOMAIN-KEYWORD,microsoft,微软",
 
-    "DOMAIN,localhost,国内",
-    "DOMAIN-SUFFIX,local,国内",
-    "IP-CIDR,127.0.0.0/8,国内,no-resolve",
-    "IP-CIDR,10.0.0.0/8,国内,no-resolve",
-    "IP-CIDR,172.16.0.0/12,国内,no-resolve",
-    "IP-CIDR,192.168.0.0/16,国内,no-resolve",
     "IP-CIDR,100.64.0.0/10,国内,no-resolve",
-    "IP-CIDR,169.254.0.0/16,国内,no-resolve",
-    "IP-CIDR6,::1/128,国内,no-resolve",
-    "IP-CIDR6,fc00::/7,国内,no-resolve",
-    "IP-CIDR6,fe80::/10,国内,no-resolve",
     "RULE-SET,directRules,国内",
     "RULE-SET,proxyRules,海外",
     "GEOSITE,CN,国内",
