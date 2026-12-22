@@ -1,120 +1,101 @@
 function main(config) {
   config.mode = "rule";
   const excludedNodeNamePattern = /剩余|流量|套餐|到期|更新|订阅|群组|重置|官网/;
-  const filteredProxies = Array.isArray(config.proxies)
-    ? config.proxies.filter(
-        (proxy) =>
-          proxy &&
-          typeof proxy.name === "string" &&
-          !excludedNodeNamePattern.test(proxy.name),
-      )
-    : [];
-  const allNodes = filteredProxies.length
-    ? filteredProxies
-        .map((proxy) => proxy.name)
-        .filter((name) => name && !["DIRECT", "REJECT", "直连", "拒绝"].includes(name))
-    : [];
-  const dedupe = (items) => [...new Set(items.filter(Boolean))];
-  const allNodeChoices = allNodes.length > 0 ? allNodes : ["直连"];
-  const aiExcludedNodePattern = /香港|hk|hong kong/i;
-  const aiNodeChoices = allNodes.filter((name) => !aiExcludedNodePattern.test(name));
-  const lowMultiplierNodePattern = /(?:^|[^0-9])0\.\d+(?:x|倍)?(?:$|[^0-9])/i;
-  const lowMultiplierNodeChoices = allNodes.filter((name) => lowMultiplierNodePattern.test(name));
-  const autoNodeChoices = allNodes.filter((name) => !lowMultiplierNodePattern.test(name));
-  const fallbackAutoNodeChoices = allNodeChoices;
-  const lowMultiplierChoices = lowMultiplierNodeChoices.length > 0 ? lowMultiplierNodeChoices : allNodeChoices;
-  const baseProxyChoices = ["直连", "拒绝", ...allNodeChoices];
-  const manualChoices = dedupe(["低倍", "自动", ...baseProxyChoices]);
-  const proxyFirstChoices = dedupe(["手动", "低倍", "自动", ...baseProxyChoices]);
-  const aiProxyChoices = dedupe([
-    "手动",
-    "低倍",
-    "自动",
-    ...baseProxyChoices.slice(0, 2),
-    ...(aiNodeChoices.length > 0 ? aiNodeChoices : allNodeChoices),
-  ]);
-  const directFirstChoices = dedupe(["直连", "低倍", "自动", ...baseProxyChoices]);
-  const fallbackChoices = dedupe(["直连", "手动", "低倍", "自动", ...baseProxyChoices]);
+  const hongKongPattern = /香港|港[区區岛島]|🇭🇰|hk|hong[\s._-]*kong/i;
+  // 必须带倍率单位，避免将版本号（如 v2.0.1）或 IP 地址识别为低倍。
+  const lowMultiplierPattern = /(?:^|[^0-9.])0\.[0-9]+\s*(?:[xX](?:$|[^a-zA-Z0-9])|倍|×)/;
+  const filteredProxies = (Array.isArray(config.proxies) ? config.proxies : []).filter(
+    (proxy) =>
+      proxy &&
+      typeof proxy.name === "string" &&
+      proxy.name.trim() &&
+      !["DIRECT", "REJECT", "直连", "拒绝"].includes(proxy.name) &&
+      !excludedNodeNamePattern.test(proxy.name),
+  );
+  const allNodes = filteredProxies
+    .filter((proxy) => !/^(direct|reject)$/i.test(proxy.type))
+    .map((proxy) => proxy.name);
+  const aiNodes = allNodes.filter((name) => !hongKongPattern.test(name));
+  const providerNames = Object.keys(config["proxy-providers"] || {});
+  const hasProviders = providerNames.length > 0;
+
+  // 动态订阅由内核加载，手选和测速都要应用与静态节点相同的过滤条件。
+  const providerSource = (exclude) =>
+    hasProviders ? { use: providerNames, "exclude-filter": exclude } : {};
+  const normalSource = providerSource(excludedNodeNamePattern.source);
+  const aiSource = providerSource(
+    "(?i)" + excludedNodeNamePattern.source + "|" + hongKongPattern.source,
+  );
+  const select = (name, proxies, source = {}) => ({
+    name,
+    type: "select",
+    proxies: [...new Set(proxies)],
+    ...source,
+  });
+
+  function speedGroups(prefix, nodes, source) {
+    const auto = prefix + "自动";
+    const low = prefix + "低倍";
+    const lowNodes = nodes.filter((name) => lowMultiplierPattern.test(name));
+    const regularNodes = nodes.filter((name) => !lowMultiplierPattern.test(name));
+    const test = (name, proxies, filters = {}) => ({
+      name,
+      type: "url-test",
+      url: "http://www.gstatic.com/generate_204",
+      interval: 300,
+      tolerance: 50,
+      ...(proxies.length ? { proxies } : {}),
+      ...source,
+      ...filters,
+      "exclude-type": "direct|reject",
+      "empty-fallback": "REJECT",
+    });
+
+    // 静态订阅只有一类节点时共享测速；完全无节点时不回退到直连。
+    if (!hasProviders) {
+      return [
+        regularNodes.length ? test(auto, regularNodes) : select(auto, [lowNodes.length ? low : "拒绝"]),
+        lowNodes.length ? test(low, lowNodes) : select(low, [regularNodes.length ? auto : "拒绝"]),
+      ];
+    }
+
+    // 动态节点在覆写时尚不可见。没有已知普通节点时，自动组也接纳低倍，
+    // 以免订阅只有低倍节点时连规则更新都不可用。
+    const autoSource = regularNodes.length
+      ? { "exclude-filter": source["exclude-filter"] + "|" + lowMultiplierPattern.source }
+      : {};
+    return [
+      test(auto, regularNodes.length ? regularNodes : nodes, autoSource),
+      test(low, lowNodes, { filter: lowMultiplierPattern.source }),
+    ];
+  }
+
+  const baseChoices = ["直连", "拒绝", ...allNodes];
+  const manualChoices = hasProviders ? ["自动", "低倍", ...baseChoices] : ["低倍", "自动", ...baseChoices];
+  const proxyFirstChoices = ["手动", "低倍", "自动", ...baseChoices];
+  const directFirstChoices = ["直连", "低倍", "自动", ...baseChoices];
 
   config.proxies = [
-    ...filteredProxies.filter((proxy) => !["直连", "拒绝"].includes(proxy.name)),
+    ...filteredProxies,
     { name: "直连", type: "direct" },
     { name: "拒绝", type: "reject" },
   ];
 
   config["proxy-groups"] = [
-    {
-      name: "自动",
-      type: "url-test",
-      url: "http://www.gstatic.com/generate_204",
-      interval: 300,
-      tolerance: 50,
-      proxies:
-        autoNodeChoices.length > 0
-          ? autoNodeChoices
-          : fallbackAutoNodeChoices.length > 0
-            ? fallbackAutoNodeChoices
-            : allNodeChoices,
-    },
-    {
-      name: "低倍",
-      type: "url-test",
-      url: "http://www.gstatic.com/generate_204",
-      interval: 300,
-      tolerance: 50,
-      proxies: lowMultiplierChoices,
-    },
-    {
-      name: "手动",
-      type: "select",
-      proxies: manualChoices,
-    },
-    {
-      name: "广告",
-      type: "select",
-      // 默认拒绝；切换为直连可临时排查误杀或兼容性问题。
-      proxies: ["拒绝", "直连"],
-    },
-    {
-      name: "AI",
-      type: "select",
-      proxies: aiProxyChoices,
-    },
-    {
-      name: "流媒",
-      type: "select",
-      proxies: proxyFirstChoices,
-    },
-    {
-      name: "谷歌",
-      type: "select",
-      proxies: proxyFirstChoices,
-    },
-    {
-      name: "TG",
-      type: "select",
-      proxies: proxyFirstChoices,
-    },
-    {
-      name: "微软",
-      type: "select",
-      proxies: directFirstChoices,
-    },
-    {
-      name: "国内",
-      type: "select",
-      proxies: directFirstChoices,
-    },
-    {
-      name: "海外",
-      type: "select",
-      proxies: proxyFirstChoices,
-    },
-    {
-      name: "漏网之鱼",
-      type: "select",
-      proxies: fallbackChoices,
-    },
+    ...speedGroups("", allNodes, normalSource),
+    ...speedGroups("AI", aiNodes, aiSource),
+    select("手动", manualChoices, normalSource),
+    // 默认拒绝；切换为直连可临时排查误杀或兼容性问题。
+    select("广告", ["拒绝", "直连"]),
+    // 不引用通用手动、低倍或自动组，防止间接选中香港节点。
+    select("AI", ["AI自动", "AI低倍", "直连", "拒绝", ...aiNodes], aiSource),
+    select("流媒", proxyFirstChoices, normalSource),
+    select("谷歌", proxyFirstChoices, normalSource),
+    select("TG", proxyFirstChoices, normalSource),
+    select("微软", directFirstChoices, normalSource),
+    select("国内", directFirstChoices, normalSource),
+    select("海外", proxyFirstChoices, normalSource),
+    select("漏网之鱼", ["直连", ...proxyFirstChoices], normalSource),
   ];
 
   config["rule-providers"] = {
@@ -122,7 +103,7 @@ function main(config) {
     // Anti-AD：覆盖广告、跟踪和常见推广域名。
     antiAdRules: {
       type: "http",
-      behavior: "classical",
+      behavior: "domain",
       format: "yaml",
       url: "https://raw.githubusercontent.com/privacy-protection-tools/anti-AD/master/anti-ad-clash.yaml",
       path: "./ruleset/anti-ad-clash.yaml",
@@ -153,7 +134,7 @@ function main(config) {
       behavior: "classical",
       url: "https://raw.githubusercontent.com/wsq0102/config/master/direct.yaml",
       path: "./ruleset/direct.yaml",
-      interval: 86400,
+      interval: 3600,
       proxy: "自动",
     },
     proxyRules: {
@@ -161,7 +142,7 @@ function main(config) {
       behavior: "classical",
       url: "https://raw.githubusercontent.com/wsq0102/config/master/proxy.yaml",
       path: "./ruleset/proxy.yaml",
-      interval: 86400,
+      interval: 3600,
       proxy: "自动",
     },
   };
@@ -205,8 +186,9 @@ function main(config) {
     // 去广告规则必须放在业务分流规则之前，避免广告请求被送入代理。
     "GEOSITE,category-ads-all,广告",
     "RULE-SET,antiAdRules,广告",
-    "RULE-SET,blackmatrixAdvertisingRules,广告",
     "RULE-SET,blackmatrixAdvertisingDomainRules,广告",
+    // 经典规则包含 IP 段，不为匹配广告 IP 额外解析域名。
+    "RULE-SET,blackmatrixAdvertisingRules,广告,no-resolve",
     // 远程规则不可用时的内置兜底规则。
     "DOMAIN-SUFFIX,doubleclick.net,广告",
     "DOMAIN-SUFFIX,googlesyndication.com,广告",
@@ -231,6 +213,10 @@ function main(config) {
     "DOMAIN-SUFFIX,vungle.com,广告",
     "DOMAIN-SUFFIX,ironsource.com,广告",
     "DOMAIN-SUFFIX,unityads.unity3d.com,广告",
+
+    // 自定义分流优先于业务分类，但不覆盖本机、局域网和广告规则。
+    "RULE-SET,directRules,国内",
+    "RULE-SET,proxyRules,海外",
 
     "DOMAIN-SUFFIX,openai.com,AI",
     "DOMAIN-SUFFIX,chatgpt.com,AI",
@@ -332,13 +318,8 @@ function main(config) {
     "DOMAIN-SUFFIX,gstatic.com,谷歌",
     "DOMAIN-SUFFIX,googleusercontent.com,谷歌",
     "DOMAIN-SUFFIX,ggpht.com,谷歌",
-    "DOMAIN-SUFFIX,googlevideo.com,谷歌",
-    "DOMAIN-SUFFIX,youtube.com,谷歌",
-    "DOMAIN-SUFFIX,ytimg.com,谷歌",
-    "DOMAIN-SUFFIX,youtu.be,谷歌",
     "DOMAIN-SUFFIX,appspot.com,谷歌",
     "DOMAIN-KEYWORD,google,谷歌",
-    "DOMAIN-KEYWORD,youtube,谷歌",
 
     "DOMAIN-SUFFIX,telegram.org,TG",
     "DOMAIN-SUFFIX,t.me,TG",
@@ -372,8 +353,6 @@ function main(config) {
     "DOMAIN-KEYWORD,microsoft,微软",
 
     "IP-CIDR,100.64.0.0/10,国内,no-resolve",
-    "RULE-SET,directRules,国内",
-    "RULE-SET,proxyRules,海外",
     "GEOSITE,CN,国内",
     "GEOIP,CN,国内",
     "GEOSITE,geolocation-!cn,海外",
