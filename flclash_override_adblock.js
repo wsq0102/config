@@ -33,48 +33,73 @@ function main(config) {
     ...source,
   });
 
+  // 测速周期（秒）与切换容差（毫秒）。极速看延迟，低倍看流量倍率。
+  const testSettings = {
+    极速: { interval: 180, tolerance: 20 },
+    自动: { interval: 300, tolerance: 30 },
+    低倍: { interval: 600, tolerance: 50 },
+    AI自动: { interval: 300, tolerance: 50 },
+    AI低倍: { interval: 600, tolerance: 50 },
+  };
+  const testUrl = "http://www.gstatic.com/generate_204";
+  function speedTest(name, proxies, source, fallback = "拒绝") {
+    if (!hasProviders && !proxies.length) return select(name, [fallback]);
+    return {
+      name,
+      type: "url-test",
+      url: testUrl,
+      lazy: true,
+      ...testSettings[name],
+      ...(proxies.length ? { proxies } : {}),
+      ...source,
+      "exclude-type": "direct|reject",
+      "empty-fallback": "REJECT",
+    };
+  }
+
   function speedGroups(prefix, nodes, source) {
     const auto = prefix + "自动";
     const low = prefix + "低倍";
     const lowNodes = nodes.filter((name) => lowMultiplierPattern.test(name));
     const regularNodes = nodes.filter((name) => !lowMultiplierPattern.test(name));
-    const test = (name, proxies, filters = {}) => ({
-      name,
-      type: "url-test",
-      url: "http://www.gstatic.com/generate_204",
-      interval: 300,
-      tolerance: 50,
-      ...(proxies.length ? { proxies } : {}),
-      ...source,
-      ...filters,
-      "exclude-type": "direct|reject",
-      "empty-fallback": "REJECT",
-    });
 
-    // 静态订阅只有一类节点时共享测速；完全无节点时不回退到直连。
+    // 纯静态订阅缺一类时复用另一组；两类都没有时拒绝，不静默直连。
     if (!hasProviders) {
       return [
-        regularNodes.length ? test(auto, regularNodes) : select(auto, [lowNodes.length ? low : "拒绝"]),
-        lowNodes.length ? test(low, lowNodes) : select(low, [regularNodes.length ? auto : "拒绝"]),
+        speedTest(auto, regularNodes, source, lowNodes.length ? low : "拒绝"),
+        speedTest(low, lowNodes, source, regularNodes.length ? auto : "拒绝"),
       ];
     }
 
-    // 动态节点在覆写时尚不可见。没有已知普通节点时，自动组也接纳低倍，
-    // 以免订阅只有低倍节点时连规则更新都不可用。
+    // 动态订阅尚未展开。没有已知普通节点时，自动也接纳低倍，保证规则可更新。
     const autoSource = regularNodes.length
-      ? { "exclude-filter": source["exclude-filter"] + "|" + lowMultiplierPattern.source }
-      : {};
-    return [
-      test(auto, regularNodes.length ? regularNodes : nodes, autoSource),
-      test(low, lowNodes, { filter: lowMultiplierPattern.source }),
-    ];
+      ? { ...source, "exclude-filter": source["exclude-filter"] + "|" + lowMultiplierPattern.source }
+      : source;
+    const autoGroup = speedTest(auto, regularNodes.length ? regularNodes : nodes, autoSource);
+    const lowSource = { ...source, filter: lowMultiplierPattern.source };
+    if (lowNodes.length) return [autoGroup, speedTest(low, lowNodes, lowSource)];
+
+    // Concord 的 use-position 将动态低倍节点排在兜底组之前。没有低倍时
+    // 仍能播放视频；AI 只能退回 AI自动，不能经由极速选到香港节点。
+    const positions = {};
+    for (const provider of providerNames) positions[provider] = 0;
+    return [autoGroup, {
+      name: low,
+      type: "fallback",
+      url: testUrl,
+      interval: testSettings[low].interval,
+      lazy: true,
+      ...lowSource,
+      "use-position": positions,
+      "exclude-type": "direct|reject",
+      "empty-fallback": "REJECT",
+      proxies: [prefix ? auto : "极速"],
+    }];
   }
 
-  const baseChoices = ["直连", "拒绝", ...allNodes];
-  const manualChoices = hasProviders ? ["自动", "低倍", ...baseChoices] : ["低倍", "自动", ...baseChoices];
-  const proxyFirstChoices = ["手动", "低倍", "自动", ...baseChoices];
-  const directFirstChoices = ["直连", "低倍", "自动", ...baseChoices];
-
+  // 普通业务只列策略，完整节点列表集中在手动组；AI 保留独立的非香港列表。
+  const choices = ["极速", "自动", "低倍", "手动", "直连", "拒绝"];
+  const business = (name, preferred) => select(name, [preferred, ...choices]);
   config.proxies = [
     ...filteredProxies,
     { name: "直连", type: "direct" },
@@ -82,20 +107,21 @@ function main(config) {
   ];
 
   config["proxy-groups"] = [
+    speedTest("极速", allNodes, normalSource),
     ...speedGroups("", allNodes, normalSource),
     ...speedGroups("AI", aiNodes, aiSource),
-    select("手动", manualChoices, normalSource),
-    // 默认拒绝；切换为直连可临时排查误杀或兼容性问题。
+    select("手动", ["极速", ...allNodes], normalSource),
     select("广告", ["拒绝", "直连"]),
-    // 不引用通用手动、低倍或自动组，防止间接选中香港节点。
     select("AI", ["AI自动", "AI低倍", "直连", "拒绝", ...aiNodes], aiSource),
-    select("流媒", proxyFirstChoices, normalSource),
-    select("谷歌", proxyFirstChoices, normalSource),
-    select("TG", proxyFirstChoices, normalSource),
-    select("微软", directFirstChoices, normalSource),
-    select("国内", directFirstChoices, normalSource),
-    select("海外", proxyFirstChoices, normalSource),
-    select("漏网之鱼", ["直连", ...proxyFirstChoices], normalSource),
+    business("开发", "极速"),
+    business("YouTube", "低倍"),
+    business("流媒", "低倍"),
+    business("谷歌", "极速"),
+    business("TG", "极速"),
+    business("微软", "直连"),
+    business("国内", "直连"),
+    business("海外", "极速"),
+    business("漏网之鱼", "直连"),
   ];
 
   config["rule-providers"] = {
@@ -169,7 +195,11 @@ function main(config) {
     ],
   };
 
-  config.rules = [
+  // 只在明确属于该业务的域名下匹配子域。共享域名上的专用主机用 DOMAIN。
+  const suffixRules = (policy, domains) =>
+    domains.map((domain) => "DOMAIN-SUFFIX," + domain + "," + policy);
+
+  const localRules = [
     // 本机和局域网始终直连，不受「国内」策略组选择的影响。
     "DOMAIN,localhost,DIRECT",
     "DOMAIN-SUFFIX,local,DIRECT",
@@ -182,7 +212,9 @@ function main(config) {
     "IP-CIDR6,::1/128,DIRECT,no-resolve",
     "IP-CIDR6,fc00::/7,DIRECT,no-resolve",
     "IP-CIDR6,fe80::/10,DIRECT,no-resolve",
+  ];
 
+  const adRules = [
     // 去广告规则必须放在业务分流规则之前，避免广告请求被送入代理。
     "GEOSITE,category-ads-all,广告",
     "RULE-SET,antiAdRules,广告",
@@ -213,119 +245,73 @@ function main(config) {
     "DOMAIN-SUFFIX,vungle.com,广告",
     "DOMAIN-SUFFIX,ironsource.com,广告",
     "DOMAIN-SUFFIX,unityads.unity3d.com,广告",
+  ];
 
+  const customRules = [
     // 自定义分流优先于业务分类，但不覆盖本机、局域网和广告规则。
     "RULE-SET,directRules,国内",
     "RULE-SET,proxyRules,海外",
+  ];
 
-    "DOMAIN-SUFFIX,openai.com,AI",
-    "DOMAIN-SUFFIX,chatgpt.com,AI",
-    "DOMAIN-SUFFIX,oaistatic.com,AI",
-    "DOMAIN-SUFFIX,oaiusercontent.com,AI",
-    "DOMAIN-SUFFIX,ai.com,AI",
-    "DOMAIN-SUFFIX,anthropic.com,AI",
-    "DOMAIN-SUFFIX,claude.ai,AI",
-    "DOMAIN-SUFFIX,perplexity.ai,AI",
-    "DOMAIN-SUFFIX,poe.com,AI",
-    "DOMAIN-SUFFIX,gemini.google.com,AI",
-    "DOMAIN-SUFFIX,x.ai,AI",
-    "DOMAIN-SUFFIX,grok.com,AI",
-    "DOMAIN-KEYWORD,openai,AI",
-    "DOMAIN-KEYWORD,chatgpt,AI",
-    "DOMAIN-KEYWORD,claude,AI",
-    "DOMAIN-KEYWORD,perplexity,AI",
-    "DOMAIN-KEYWORD,grok,AI",
+  // 专用入口必须早于 Google、微软及 GitHub 通用域名。
+  const aiRules = [
+    ...suffixRules("AI", [
+      "openai.com", "chatgpt.com", "oaistatic.com", "oaiusercontent.com", "ai.com",
+      "anthropic.com", "claude.ai", "claude.com", "claudeusercontent.com",
+      "perplexity.ai", "poe.com", "x.ai", "grok.com",
+      "gemini.google.com", "aistudio.google.com", "generativelanguage.googleapis.com",
+      "copilot.microsoft.com", "githubcopilot.com",
+    ]),
+    "DOMAIN,copilot-proxy.githubusercontent.com,AI",
+    "DOMAIN,origin-tracker.githubusercontent.com,AI",
+    "DOMAIN,copilot-telemetry.githubusercontent.com,AI",
+  ];
 
-    "DOMAIN-SUFFIX,netflix.com,流媒",
-    "DOMAIN-SUFFIX,nflxvideo.net,流媒",
-    "DOMAIN-SUFFIX,nflximg.net,流媒",
-    "DOMAIN-SUFFIX,nflxso.net,流媒",
-    "DOMAIN-SUFFIX,nflxext.com,流媒",
-    "DOMAIN-SUFFIX,fast.com,流媒",
-    "DOMAIN-SUFFIX,disneyplus.com,流媒",
-    "DOMAIN-SUFFIX,disney-plus.net,流媒",
-    "DOMAIN-SUFFIX,dssott.com,流媒",
-    "DOMAIN-SUFFIX,bamgrid.com,流媒",
-    "DOMAIN-SUFFIX,hotstar.com,流媒",
-    "DOMAIN-SUFFIX,hotstarext.com,流媒",
-    "DOMAIN-SUFFIX,hulu.com,流媒",
-    "DOMAIN-SUFFIX,hbomax.com,流媒",
-    "DOMAIN-SUFFIX,hbo.com,流媒",
-    "DOMAIN-SUFFIX,max.com,流媒",
-    "DOMAIN-SUFFIX,primevideo.com,流媒",
-    "DOMAIN-SUFFIX,amazonvideo.com,流媒",
-    "DOMAIN-SUFFIX,media-amazon.com,流媒",
-    "DOMAIN-SUFFIX,music.amazon.com,流媒",
-    "DOMAIN-SUFFIX,peacocktv.com,流媒",
-    "DOMAIN-SUFFIX,paramountplus.com,流媒",
-    "DOMAIN-SUFFIX,pplusstatic.com,流媒",
-    "DOMAIN-SUFFIX,pluto.tv,流媒",
-    "DOMAIN-SUFFIX,discoveryplus.com,流媒",
-    "DOMAIN-SUFFIX,dplus-ph-ww.com,流媒",
-    "DOMAIN-SUFFIX,dazn.com,流媒",
-    "DOMAIN-SUFFIX,dazn-api.com,流媒",
-    "DOMAIN-SUFFIX,mubi.com,流媒",
-    "DOMAIN-SUFFIX,crave.ca,流媒",
-    "DOMAIN-SUFFIX,tver.jp,流媒",
-    "DOMAIN-SUFFIX,bbciplayer.com,流媒",
-    "DOMAIN-KEYWORD,iplayer,流媒",
-    "DOMAIN-SUFFIX,spotify.com,流媒",
-    "DOMAIN-SUFFIX,scdn.co,流媒",
-    "DOMAIN-SUFFIX,spotifycdn.com,流媒",
-    "DOMAIN-SUFFIX,tidal.com,流媒",
-    "DOMAIN-SUFFIX,soundcloud.com,流媒",
-    "DOMAIN-SUFFIX,sndcdn.com,流媒",
-    "DOMAIN-SUFFIX,deezer.com,流媒",
-    "DOMAIN-SUFFIX,dzcdn.net,流媒",
-    "DOMAIN-SUFFIX,pandora.com,流媒",
-    "DOMAIN-SUFFIX,music.apple.com,流媒",
-    "DOMAIN-SUFFIX,applemusic.com,流媒",
-    "DOMAIN-SUFFIX,tubi.tv,流媒",
-    "DOMAIN-SUFFIX,plex.tv,流媒",
-    "DOMAIN-SUFFIX,viki.com,流媒",
-    "DOMAIN-SUFFIX,viu.com,流媒",
-    "DOMAIN-SUFFIX,crunchyroll.com,流媒",
-    "DOMAIN-SUFFIX,abema.tv,流媒",
-    "DOMAIN-SUFFIX,twitch.tv,流媒",
-    "DOMAIN-SUFFIX,ttvnw.net,流媒",
-    "DOMAIN-SUFFIX,nicochannel.jp,流媒",
-    "DOMAIN-SUFFIX,nicovideo.jp,流媒",
-    "DOMAIN-SUFFIX,tv.apple.com,流媒",
-    "DOMAIN-SUFFIX,youtube.com,流媒",
-    "DOMAIN-SUFFIX,googlevideo.com,流媒",
-    "DOMAIN-SUFFIX,ytimg.com,流媒",
-    "DOMAIN-SUFFIX,youtu.be,流媒",
-    "DOMAIN-KEYWORD,youtube,流媒",
-    "DOMAIN-KEYWORD,netflix,流媒",
-    "DOMAIN-KEYWORD,disney,流媒",
-    "DOMAIN-KEYWORD,hulu,流媒",
-    "DOMAIN-KEYWORD,primevideo,流媒",
-    "DOMAIN-KEYWORD,peacock,流媒",
-    "DOMAIN-KEYWORD,paramount,流媒",
-    "DOMAIN-KEYWORD,spotify,流媒",
-    "DOMAIN-KEYWORD,crunchyroll,流媒",
-    "DOMAIN-KEYWORD,netflixcdn,流媒",
-    "DOMAIN-KEYWORD,discoveryplus,流媒",
-    "DOMAIN-KEYWORD,dazn,流媒",
-    "DOMAIN-KEYWORD,deezer,流媒",
-    "DOMAIN-KEYWORD,pandora,流媒",
-    "DOMAIN-KEYWORD,soundcloud,流媒",
-    "DOMAIN-KEYWORD,applemusic,流媒",
-    "DOMAIN-KEYWORD,twitch,流媒",
+  const developmentRules = suffixRules("开发", [
+    // GitHub 网页、API、Raw、Releases、Pages 和容器镜像。
+    "github.com", "githubusercontent.com", "githubassets.com", "github.io", "ghcr.io",
+    "npmjs.com", "npmjs.org",
+    "docker.io", "docker.com",
+    "pypi.org", "pythonhosted.org", "pypi.python.org",
+  ]);
 
-    "DOMAIN-SUFFIX,google.com,谷歌",
-    "DOMAIN-SUFFIX,googleapis.com,谷歌",
-    "DOMAIN-SUFFIX,gstatic.com,谷歌",
-    "DOMAIN-SUFFIX,googleusercontent.com,谷歌",
-    "DOMAIN-SUFFIX,ggpht.com,谷歌",
-    "DOMAIN-SUFFIX,appspot.com,谷歌",
-    "DOMAIN-KEYWORD,google,谷歌",
+  const youtubeRules = [
+    ...suffixRules("YouTube", [
+      "youtube.com", "youtu.be", "googlevideo.com", "ytimg.com", "youtube-nocookie.com",
+      "youtubei.googleapis.com", "youtube.googleapis.com", "youtubeembeddedplayer.googleapis.com",
+      "youtubekids.com", "youtubeeducation.com", "yt.be",
+    ]),
+    "DOMAIN,yt3.googleusercontent.com,YouTube",
+    "DOMAIN,yt3.ggpht.com,YouTube",
+    "DOMAIN,youtube-ui.l.google.com,YouTube",
+    "DOMAIN,wide-youtube.l.google.com,YouTube",
+  ];
 
-    "DOMAIN-SUFFIX,telegram.org,TG",
-    "DOMAIN-SUFFIX,t.me,TG",
-    "DOMAIN-SUFFIX,tdesktop.com,TG",
-    "DOMAIN-SUFFIX,telegra.ph,TG",
-    "DOMAIN-SUFFIX,telesco.pe,TG",
+  const mediaRules = suffixRules("流媒", [
+    // 视频：不匹配 Amazon 等平台共用的图片域名。
+    "netflix.com", "netflix.net", "nflxvideo.net", "nflximg.net", "nflximg.com",
+    "nflxso.net", "nflxext.com", "fast.com",
+    "disneyplus.com", "disney-plus.net", "dssott.com", "bamgrid.com",
+    "hotstar.com", "hotstarext.com", "hulu.com", "hbomax.com", "hbo.com", "max.com",
+    "primevideo.com", "amazonvideo.com", "peacocktv.com", "paramountplus.com", "pplusstatic.com",
+    "pluto.tv", "discoveryplus.com", "dplus-ph-ww.com", "dazn.com", "dazn-api.com",
+    "mubi.com", "crave.ca", "tver.jp", "bbciplayer.com", "tubi.tv", "plex.tv",
+    "viki.com", "viu.com", "crunchyroll.com", "abema.tv", "twitch.tv", "ttvnw.net",
+    "nicochannel.jp", "nicovideo.jp", "tv.apple.com",
+    // 音乐（YouTube Music 由 youtube.com 覆盖）。
+    "music.amazon.com", "music.apple.com", "applemusic.com",
+    "spotify.com", "scdn.co", "spotifycdn.com", "tidal.com", "soundcloud.com",
+    "sndcdn.com", "deezer.com", "dzcdn.net", "pandora.com",
+  ]);
+
+  const googleRules = suffixRules("谷歌", [
+    "google.com", "google.com.hk", "google.com.tw", "google.co.jp", "google.co.uk",
+    "googleapis.com", "gstatic.com", "googleusercontent.com", "ggpht.com", "appspot.com",
+    "gmail.com", "googlemail.com", "googledrive.com",
+  ]);
+
+  const telegramRules = [
+    ...suffixRules("TG", ["telegram.org", "t.me", "tdesktop.com", "telegra.ph", "telesco.pe"]),
     "IP-CIDR,91.108.4.0/22,TG,no-resolve",
     "IP-CIDR,91.108.8.0/22,TG,no-resolve",
     "IP-CIDR,91.108.12.0/22,TG,no-resolve",
@@ -335,29 +321,40 @@ function main(config) {
     "IP-CIDR6,2001:67c:4e8::/48,TG,no-resolve",
     "IP-CIDR6,2001:b28:f23d::/48,TG,no-resolve",
     "IP-CIDR6,2001:b28:f23f::/48,TG,no-resolve",
+  ];
 
-    "DOMAIN-SUFFIX,microsoft.com,微软",
-    "DOMAIN-SUFFIX,microsoftonline.com,微软",
-    "DOMAIN-SUFFIX,live.com,微软",
-    "DOMAIN-SUFFIX,office.com,微软",
-    "DOMAIN-SUFFIX,office365.com,微软",
-    "DOMAIN-SUFFIX,outlook.com,微软",
-    "DOMAIN-SUFFIX,onedrive.com,微软",
-    "DOMAIN-SUFFIX,sharepoint.com,微软",
-    "DOMAIN-SUFFIX,windows.com,微软",
-    "DOMAIN-SUFFIX,windows.net,微软",
-    "DOMAIN-SUFFIX,msftconnecttest.com,微软",
-    "DOMAIN-SUFFIX,msftncsi.com,微软",
-    "DOMAIN-SUFFIX,bing.com,微软",
-    "DOMAIN-SUFFIX,xboxlive.com,微软",
-    "DOMAIN-KEYWORD,microsoft,微软",
+  const microsoftRules = [
+    // 网络连通性检测单独直连；系统更新、办公及云盘由微软组统一控制。
+    ...suffixRules("DIRECT", ["msftconnecttest.com", "msftncsi.com"]),
+    ...suffixRules("微软", [
+      "windowsupdate.com", "windows.com", "windows.net",
+      "office.com", "office.net", "office365.com", "microsoft365.com", "outlook.com",
+      "onedrive.com", "1drv.com", "1drv.ms", "sharepoint.com",
+      "microsoft.com", "microsoftonline.com", "live.com", "bing.com", "xboxlive.com",
+    ]),
+  ];
 
+  const geoRules = [
     "IP-CIDR,100.64.0.0/10,国内,no-resolve",
+    // 能按域名判定就不为 GEOIP 提前解析；未知域名仍保留国内 IP 兜底。
     "GEOSITE,CN,国内",
-    "GEOIP,CN,国内",
     "GEOSITE,geolocation-!cn,海外",
-
+    "GEOIP,CN,国内",
     "MATCH,漏网之鱼",
+  ];
+
+  config.rules = [
+    ...localRules,
+    ...adRules,
+    ...customRules,
+    ...aiRules,
+    ...developmentRules,
+    ...youtubeRules,
+    ...mediaRules,
+    ...googleRules,
+    ...telegramRules,
+    ...microsoftRules,
+    ...geoRules,
   ];
 
   return config;
