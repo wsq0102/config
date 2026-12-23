@@ -83,9 +83,10 @@ function main(config) {
     };
   }
 
-  // 业务组默认跟随「手动」，也可以单独选择其他策略或节点。
+  // 业务组默认跟随「手动」；微软、国内和漏网之鱼优先直连。
   const choices = ["手动", "自动", "低倍", "直连", "拒绝"];
-  const business = (name) => select(name, [...choices, ...allNodes], normalSource);
+  const business = (name, preferred = "手动") =>
+    select(name, [preferred, ...choices, ...allNodes], normalSource);
   config.proxies = [
     ...filteredProxies,
     { name: "直连", type: "direct" },
@@ -102,10 +103,10 @@ function main(config) {
     business("流媒"),
     business("谷歌"),
     business("TG"),
-    business("微软"),
-    select("国内", choices),
+    business("微软", "直连"),
+    select("国内", ["直连", ...choices]),
     business("海外"),
-    business("漏网之鱼"),
+    business("漏网之鱼", "直连"),
   ];
 
   config["rule-providers"] = {
