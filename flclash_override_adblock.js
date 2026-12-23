@@ -31,8 +31,6 @@ function main(config) {
   const aiSource = providerSource(
     "(?i)" + excludedNodeNamePattern.source + "|" + hongKongPattern.source,
   );
-  // 动态节点也排在「拒绝」「直连」之前；没有合格节点时默认拒绝。
-  if (hasProviders) aiSource["use-position"] = providerPositions(aiNodes.length);
   const select = (name, proxies, source = {}) => ({
     name,
     type: "select",
@@ -40,15 +38,14 @@ function main(config) {
     ...source,
   });
 
-  // 测速周期（秒）与切换容差（毫秒）。极速看延迟，低倍看流量倍率。
+  // 自动从全部有效节点中选低延迟线路；低倍优先节省套餐流量。
   const testSettings = {
-    极速: { interval: 180, tolerance: 20 },
-    自动: { interval: 300, tolerance: 30 },
+    自动: { interval: 180, tolerance: 20 },
     低倍: { interval: 600, tolerance: 50 },
   };
   const testUrl = "http://www.gstatic.com/generate_204";
-  function speedTest(name, proxies, source, fallback = "拒绝") {
-    if (!hasProviders && !proxies.length) return select(name, [fallback]);
+  function speedTest(name, proxies, source) {
+    if (!hasProviders && !proxies.length) return select(name, ["拒绝"]);
     return {
       name,
       type: "url-test",
@@ -62,46 +59,33 @@ function main(config) {
     };
   }
 
-  function speedGroups(nodes, source) {
-    const auto = "自动";
-    const low = "低倍";
-    const lowNodes = nodes.filter((name) => lowMultiplierPattern.test(name));
-    const regularNodes = nodes.filter((name) => !lowMultiplierPattern.test(name));
-
-    // 纯静态订阅缺一类时复用另一组；两类都没有时拒绝，不静默直连。
-    if (!hasProviders) {
-      return [
-        speedTest(auto, regularNodes, source, lowNodes.length ? low : "拒绝"),
-        speedTest(low, lowNodes, source, regularNodes.length ? auto : "拒绝"),
-      ];
+  function lowMultiplierGroup() {
+    const lowNodes = allNodes.filter((name) => lowMultiplierPattern.test(name));
+    // 静态订阅全是低倍或没有低倍时，复用自动组，避免重复测速。
+    if (!hasProviders && (!lowNodes.length || lowNodes.length === allNodes.length)) {
+      return select("低倍", [allNodes.length ? "自动" : "拒绝"]);
     }
+    const source = hasProviders ? { ...normalSource, filter: lowMultiplierPattern.source } : {};
+    if (lowNodes.length) return speedTest("低倍", lowNodes, source);
 
-    // 动态订阅尚未展开。没有已知普通节点时，自动也接纳低倍，保证规则可更新。
-    const autoSource = regularNodes.length
-      ? { ...source, "exclude-filter": source["exclude-filter"] + "|" + lowMultiplierPattern.source }
-      : source;
-    const autoGroup = speedTest(auto, regularNodes.length ? regularNodes : nodes, autoSource);
-    const lowSource = { ...source, filter: lowMultiplierPattern.source };
-    if (lowNodes.length) return [autoGroup, speedTest(low, lowNodes, lowSource)];
-
-    // 优先使用动态低倍节点，没有时回退到极速。
-    return [autoGroup, {
-      name: low,
+    // 动态节点尚未加载时，先尝试订阅中的低倍节点，再回退到自动组。
+    return {
+      name: "低倍",
       type: "fallback",
       url: testUrl,
-      interval: testSettings[low].interval,
+      interval: testSettings.低倍.interval,
       lazy: true,
-      ...lowSource,
+      ...source,
       "use-position": providerPositions(0),
       "exclude-type": "direct|reject",
       "empty-fallback": "REJECT",
-      proxies: ["极速"],
-    }];
+      proxies: ["自动"],
+    };
   }
 
-  // 普通业务只列策略，完整节点列表集中在手动组；AI 保留独立的非香港列表。
-  const choices = ["极速", "自动", "低倍", "手动", "直连", "拒绝"];
-  const business = (name, preferred) => select(name, [preferred, ...choices]);
+  // 业务组默认跟随「手动」，也可以单独选择其他策略或节点。
+  const choices = ["手动", "自动", "低倍", "直连", "拒绝"];
+  const business = (name) => select(name, [...choices, ...allNodes], normalSource);
   config.proxies = [
     ...filteredProxies,
     { name: "直连", type: "direct" },
@@ -109,20 +93,19 @@ function main(config) {
   ];
 
   config["proxy-groups"] = [
-    speedTest("极速", allNodes, normalSource),
-    ...speedGroups(allNodes, normalSource),
-    select("手动", ["极速", ...allNodes], normalSource),
+    speedTest("自动", allNodes, normalSource),
+    lowMultiplierGroup(),
+    select("手动", ["低倍", "自动", ...allNodes], normalSource),
     select("广告", ["拒绝", "直连"]),
-    select("AI", [...aiNodes, "拒绝", "直连"], aiSource),
-    business("开发", "极速"),
-    business("YouTube", "低倍"),
-    business("流媒", "低倍"),
-    business("谷歌", "极速"),
-    business("TG", "极速"),
-    business("微软", "直连"),
-    business("国内", "直连"),
-    business("海外", "极速"),
-    business("漏网之鱼", "直连"),
+    // AI 先列五项通用策略，再列非香港节点；通用策略使用各自的节点范围。
+    select("AI", [...choices, ...aiNodes], aiSource),
+    business("流媒"),
+    business("谷歌"),
+    business("TG"),
+    business("微软"),
+    select("国内", choices),
+    business("海外"),
+    business("漏网之鱼"),
   ];
 
   config["rule-providers"] = {
@@ -268,42 +251,70 @@ function main(config) {
     "DOMAIN,copilot-telemetry.githubusercontent.com,AI",
   ];
 
-  const developmentRules = suffixRules("开发", [
-    // GitHub 网页、API、Raw、Releases、Pages 和容器镜像。
-    "github.com", "githubusercontent.com", "githubassets.com", "github.io", "ghcr.io",
-    "npmjs.com", "npmjs.org",
-    "docker.io", "docker.com",
-    "pypi.org", "pythonhosted.org", "pypi.python.org",
-  ]);
-
-  const youtubeRules = [
-    ...suffixRules("YouTube", [
-      "youtube.com", "youtu.be", "googlevideo.com", "ytimg.com", "youtube-nocookie.com",
-      "youtubei.googleapis.com", "youtube.googleapis.com", "youtubeembeddedplayer.googleapis.com",
-      "youtubekids.com", "youtubeeducation.com", "yt.be",
+  // 代码托管、软件包与镜像下载明确走海外；Copilot 仍由前面的 AI 规则接管。
+  const overseasRules = [
+    ...suffixRules("海外", [
+      "github.com", "githubusercontent.com", "githubassets.com", "github.io", "github.dev", "ghcr.io",
+      "docker.io", "docker.com", "dockerstatic.com", "dhi.io",
+      "npmjs.com", "npmjs.org", "pypi.org", "pythonhosted.org", "pypi.python.org",
     ]),
-    "DOMAIN,yt3.googleusercontent.com,YouTube",
-    "DOMAIN,yt3.ggpht.com,YouTube",
-    "DOMAIN,youtube-ui.l.google.com,YouTube",
-    "DOMAIN,wide-youtube.l.google.com,YouTube",
+    // GitHub 发布包和 Docker 镜像层：不匹配整个 S3 或 Cloudflare 存储域名。
+    "DOMAIN,github-cloud.s3.amazonaws.com,海外",
+    "DOMAIN,github-production-release-asset-2e65be.s3.amazonaws.com,海外",
+    "DOMAIN,github-production-repository-file-5c1aeb.s3.amazonaws.com,海外",
+    "DOMAIN,github-production-user-asset-6210df.s3.amazonaws.com,海外",
+    "DOMAIN,docker-images-prod.6aa30f8b08e16409b46e0173d6de2f56.r2.cloudflarestorage.com,海外",
   ];
 
-  const mediaRules = suffixRules("流媒", [
-    // 视频：不匹配 Amazon 等平台共用的图片域名。
-    "netflix.com", "netflix.net", "nflxvideo.net", "nflximg.net", "nflximg.com",
-    "nflxso.net", "nflxext.com", "fast.com",
-    "disneyplus.com", "disney-plus.net", "dssott.com", "bamgrid.com",
-    "hotstar.com", "hotstarext.com", "hulu.com", "hbomax.com", "hbo.com", "max.com",
-    "primevideo.com", "amazonvideo.com", "peacocktv.com", "paramountplus.com", "pplusstatic.com",
-    "pluto.tv", "discoveryplus.com", "dplus-ph-ww.com", "dazn.com", "dazn-api.com",
-    "mubi.com", "crave.ca", "tver.jp", "bbciplayer.com", "tubi.tv", "plex.tv",
-    "viki.com", "viu.com", "crunchyroll.com", "abema.tv", "twitch.tv", "ttvnw.net",
-    "nicochannel.jp", "nicovideo.jp", "tv.apple.com",
-    // 音乐（YouTube Music 由 youtube.com 覆盖）。
-    "music.amazon.com", "music.apple.com", "applemusic.com",
-    "spotify.com", "scdn.co", "spotifycdn.com", "tidal.com", "soundcloud.com",
-    "sndcdn.com", "deezer.com", "dzcdn.net", "pandora.com",
-  ]);
+  // 流媒优先于谷歌通用规则；共享平台只匹配对应的播放、接口和资源主机。
+  const mediaRules = [
+    ...suffixRules("流媒", [
+      // YouTube、YouTube Music、嵌入播放器和视频分发。
+      "youtube.com", "youtu.be", "googlevideo.com", "ytimg.com", "youtube-nocookie.com",
+      "youtubei.googleapis.com", "youtube.googleapis.com", "youtubeembeddedplayer.googleapis.com",
+      "youtubekids.com", "youtubeeducation.com", "yt.be", "youtube.tv", "youtubegaming.com",
+      "youtube.com.hk", "youtube.com.tw", "youtube.co.jp", "youtube.co.uk",
+
+      // Netflix、Disney+、Hulu、HBO Max、Prime Video、Apple TV+。
+      "netflix.com", "netflix.net", "netflix.ca", "nflxvideo.net", "nflximg.net", "nflximg.com",
+      "nflxso.net", "nflxext.com", "nflxsearch.net", "fast.com",
+      "disneyplus.com", "disney-plus.net", "disneystreaming.com", "streamingdisney.net",
+      "dssott.com", "bamgrid.com", "bamtech.net", "hotstar.com", "hotstarext.com",
+      "hulu.com", "hulu.jp", "huluim.com", "hulustream.com",
+      "hbomax.com", "hbomaxcdn.com", "hbo.com", "hbogo.com", "max.com",
+      "primevideo.com", "amazonvideo.com", "aiv-cdn.net", "aiv-delivery.net", "pv-cdn.net",
+      "tv.apple.com",
+
+      // 其他点播、体育和动漫平台。
+      "peacocktv.com", "paramountplus.com", "pplusstatic.com", "pluto.tv",
+      "discoveryplus.com", "dplus-ph-ww.com", "dazn.com", "dazn-api.com",
+      "mubi.com", "crave.ca", "tver.jp", "bbciplayer.com", "tubi.tv", "plex.tv",
+      "viki.com", "viu.com", "crunchyroll.com", "abema.tv", "nicochannel.jp", "nicovideo.jp",
+
+      // 直播、视频分享和短视频。
+      "twitch.tv", "ttvnw.net", "jtvnw.net", "twitchcdn.net", "twitchsvc.net", "ext-twitch.tv",
+      "vimeo.com", "vimeocdn.com", "dailymotion.com", "dmcdn.net",
+      "tiktok.com", "tiktokv.com", "tiktokcdn.com", "tiktokcdn-us.com", "tiktokcdn-eu.com",
+      "tiktokv.us", "tiktokv.eu", "ttlivecdn.com",
+
+      // 音乐。
+      "music.amazon.com", "music.apple.com", "applemusic.com",
+      "spotify.com", "scdn.co", "spotifycdn.com", "spotifycdn.net", "spoti.fi", "spotify.link",
+      "tidal.com", "soundcloud.com", "sndcdn.com", "deezer.com", "dzcdn.net", "pandora.com",
+    ]),
+    "DOMAIN,yt3.googleusercontent.com,流媒",
+    "DOMAIN,yt3.ggpht.com,流媒",
+    "DOMAIN,youtube-ui.l.google.com,流媒",
+    "DOMAIN,wide-youtube.l.google.com,流媒",
+    "DOMAIN,atv-ps.amazon.com,流媒",
+    "DOMAIN,uts-api.itunes.apple.com,流媒",
+    "DOMAIN,play-edge.itunes.apple.com,流媒",
+    "DOMAIN,np-edge.itunes.apple.com,流媒",
+    "DOMAIN,hls.itunes.apple.com,流媒",
+    "DOMAIN,hls-amt.itunes.apple.com,流媒",
+    "DOMAIN,audio-ak-spotify-com.akamaized.net,流媒",
+    "DOMAIN,audio4-ak-spotify-com.akamaized.net,流媒",
+  ];
 
   const googleRules = suffixRules("谷歌", [
     "google.com", "google.com.hk", "google.com.tw", "google.co.jp", "google.co.uk",
@@ -349,8 +360,7 @@ function main(config) {
     ...adRules,
     ...customRules,
     ...aiRules,
-    ...developmentRules,
-    ...youtubeRules,
+    ...overseasRules,
     ...mediaRules,
     ...googleRules,
     ...telegramRules,
