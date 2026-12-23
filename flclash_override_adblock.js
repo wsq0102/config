@@ -15,6 +15,12 @@ function main(config) {
   const allNodes = filteredProxies
     .filter((proxy) => !/^(direct|reject)$/i.test(proxy.type))
     .map((proxy) => proxy.name);
+  const autoNodes = [];
+  const lowNodes = [];
+  for (const name of allNodes) {
+    if (lowMultiplierPattern.test(name)) lowNodes.push(name);
+    else autoNodes.push(name);
+  }
   const aiNodes = allNodes.filter((name) => !hongKongPattern.test(name));
   const providerNames = Object.keys(config["proxy-providers"] || {});
   const hasProviders = providerNames.length > 0;
@@ -28,6 +34,7 @@ function main(config) {
     return positions;
   }
   const normalSource = providerSource(excludedNodeNamePattern.source);
+  const autoSource = providerSource(excludedNodeNamePattern.source + "|" + lowMultiplierPattern.source);
   const aiSource = providerSource(
     "(?i)" + excludedNodeNamePattern.source + "|" + hongKongPattern.source,
   );
@@ -38,7 +45,7 @@ function main(config) {
     ...source,
   });
 
-  // 自动从全部有效节点中选低延迟线路；低倍优先节省套餐流量。
+  // 自动只测速普通节点，不回退到低倍节点。
   const testSettings = {
     自动: { interval: 180, tolerance: 20 },
     低倍: { interval: 600, tolerance: 50 },
@@ -60,10 +67,9 @@ function main(config) {
   }
 
   function lowMultiplierGroup() {
-    const lowNodes = allNodes.filter((name) => lowMultiplierPattern.test(name));
-    // 静态订阅全是低倍或没有低倍时，复用自动组，避免重复测速。
-    if (!hasProviders && (!lowNodes.length || lowNodes.length === allNodes.length)) {
-      return select("低倍", [allNodes.length ? "自动" : "拒绝"]);
+    // 只有缺少低倍节点时才回退到自动；全是低倍时仍独立测速。
+    if (!hasProviders && !lowNodes.length) {
+      return select("低倍", [autoNodes.length ? "自动" : "拒绝"]);
     }
     const source = hasProviders ? { ...normalSource, filter: lowMultiplierPattern.source } : {};
     if (lowNodes.length) return speedTest("低倍", lowNodes, source);
@@ -94,7 +100,7 @@ function main(config) {
   ];
 
   config["proxy-groups"] = [
-    speedTest("自动", allNodes, normalSource),
+    speedTest("自动", autoNodes, autoSource),
     lowMultiplierGroup(),
     select("手动", ["低倍", "自动", ...allNodes], normalSource),
     select("广告", ["拒绝", "直连"]),
