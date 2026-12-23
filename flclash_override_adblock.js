@@ -22,10 +22,17 @@ function main(config) {
   // 动态订阅由内核加载，手选和测速都要应用与静态节点相同的过滤条件。
   const providerSource = (exclude) =>
     hasProviders ? { use: providerNames, "exclude-filter": exclude } : {};
+  function providerPositions(index) {
+    const positions = {};
+    for (const provider of providerNames) positions[provider] = index;
+    return positions;
+  }
   const normalSource = providerSource(excludedNodeNamePattern.source);
   const aiSource = providerSource(
     "(?i)" + excludedNodeNamePattern.source + "|" + hongKongPattern.source,
   );
+  // 动态节点也排在「拒绝」「直连」之前；没有合格节点时默认拒绝。
+  if (hasProviders) aiSource["use-position"] = providerPositions(aiNodes.length);
   const select = (name, proxies, source = {}) => ({
     name,
     type: "select",
@@ -38,8 +45,6 @@ function main(config) {
     极速: { interval: 180, tolerance: 20 },
     自动: { interval: 300, tolerance: 30 },
     低倍: { interval: 600, tolerance: 50 },
-    AI自动: { interval: 300, tolerance: 50 },
-    AI低倍: { interval: 600, tolerance: 50 },
   };
   const testUrl = "http://www.gstatic.com/generate_204";
   function speedTest(name, proxies, source, fallback = "拒绝") {
@@ -57,9 +62,9 @@ function main(config) {
     };
   }
 
-  function speedGroups(prefix, nodes, source) {
-    const auto = prefix + "自动";
-    const low = prefix + "低倍";
+  function speedGroups(nodes, source) {
+    const auto = "自动";
+    const low = "低倍";
     const lowNodes = nodes.filter((name) => lowMultiplierPattern.test(name));
     const regularNodes = nodes.filter((name) => !lowMultiplierPattern.test(name));
 
@@ -79,10 +84,7 @@ function main(config) {
     const lowSource = { ...source, filter: lowMultiplierPattern.source };
     if (lowNodes.length) return [autoGroup, speedTest(low, lowNodes, lowSource)];
 
-    // Concord 的 use-position 将动态低倍节点排在兜底组之前。没有低倍时
-    // 仍能播放视频；AI 只能退回 AI自动，不能经由极速选到香港节点。
-    const positions = {};
-    for (const provider of providerNames) positions[provider] = 0;
+    // 优先使用动态低倍节点，没有时回退到极速。
     return [autoGroup, {
       name: low,
       type: "fallback",
@@ -90,10 +92,10 @@ function main(config) {
       interval: testSettings[low].interval,
       lazy: true,
       ...lowSource,
-      "use-position": positions,
+      "use-position": providerPositions(0),
       "exclude-type": "direct|reject",
       "empty-fallback": "REJECT",
-      proxies: [prefix ? auto : "极速"],
+      proxies: ["极速"],
     }];
   }
 
@@ -108,11 +110,10 @@ function main(config) {
 
   config["proxy-groups"] = [
     speedTest("极速", allNodes, normalSource),
-    ...speedGroups("", allNodes, normalSource),
-    ...speedGroups("AI", aiNodes, aiSource),
+    ...speedGroups(allNodes, normalSource),
     select("手动", ["极速", ...allNodes], normalSource),
     select("广告", ["拒绝", "直连"]),
-    select("AI", ["AI自动", "AI低倍", "直连", "拒绝", ...aiNodes], aiSource),
+    select("AI", [...aiNodes, "拒绝", "直连"], aiSource),
     business("开发", "极速"),
     business("YouTube", "低倍"),
     business("流媒", "低倍"),
