@@ -205,6 +205,12 @@ function main(config) {
     "IP-CIDR6,fe80::/10,DIRECT,no-resolve",
   ];
 
+  // 广告源会误拦 FCM 推送主机；gvt2 连通性检测只对 Play 商店放行。
+  const googlePlayExceptions = [
+    "DOMAIN,mtalk.google.com,谷歌",
+    "AND,((DOMAIN-SUFFIX,gvt2.com),(PROCESS-NAME,com.android.vending)),谷歌",
+  ];
+
   const adRules = [
     // 去广告规则必须放在业务分流规则之前，避免广告请求被送入代理。
     "GEOSITE,category-ads-all,广告",
@@ -271,6 +277,16 @@ function main(config) {
     "DOMAIN,github-production-repository-file-5c1aeb.s3.amazonaws.com,海外",
     "DOMAIN,github-production-user-asset-6210df.s3.amazonaws.com,海外",
     "DOMAIN,docker-images-prod.6aa30f8b08e16409b46e0173d6de2f56.r2.cloudflarestorage.com,海外",
+  ];
+
+  // 安装包也可能交给系统下载管理器，下载域名需独立于商店包名匹配。
+  const googlePlayRules = [
+    ...suffixRules("谷歌", ["googleplay.com", "gvt1.com", "xn--ngstr-lra8j.com", "gvt3.com"]),
+    "DOMAIN,services.googleapis.cn,谷歌",
+    "DOMAIN,play.googleapis.cn,谷歌",
+    "DOMAIN,connectivitycheck.android.com,谷歌",
+    // 商店使用共享 CDN 或只有目标 IP 时，优先于流媒体及地区规则。
+    "PROCESS-NAME,com.android.vending,谷歌",
   ];
 
   // 流媒优先于谷歌通用规则；共享平台只匹配对应的播放、接口和资源主机。
@@ -364,10 +380,12 @@ function main(config) {
 
   config.rules = [
     ...localRules,
+    ...googlePlayExceptions,
     ...adRules,
     ...customRules,
     ...aiRules,
     ...overseasRules,
+    ...googlePlayRules,
     ...mediaRules,
     ...googleRules,
     ...telegramRules,
